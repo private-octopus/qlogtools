@@ -16,7 +16,7 @@ import json
 import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np
-import qlogparse
+from qlogtools import qlogparse
 
 def trace_one_graph(trace):
     tdf = pd.DataFrame(trace.cc_log, columns=qlogparse.cc_state.cc_headers())
@@ -24,7 +24,7 @@ def trace_one_graph(trace):
     axa = tdf.plot.scatter(x="event_time", y="cwnd", alpha=0.5, logx=False, logy=False, color="blue")
     tdf.plot.scatter(ax=axa, x="event_time", y="bytes_in_flight", xlabel="time(us)", ylabel="bytes", alpha=0.5, color="orange")
     tdf.plot.scatter(ax=axa, x="event_time", y="pacing_rate", xlabel="time(us)", ylabel="rate", alpha=0.5, color="orange")
-    plt.legend(["cwnd", "bytes_in_flight", "pacing_rate"])  
+    plt.legend(["cwnd", "bytes_in_flight", "pacing_rate"])
     plt.show()
 
 def trace_graphs(tdfs, df_names, f_name=""):
@@ -42,16 +42,16 @@ def trace_graphs(tdfs, df_names, f_name=""):
     axes.flatten()
     #fig.tight_layout()
     for i in range(0, i_max):
-        l1 = "cwin, " + df_names[i]    
+        l1 = "cwin, " + df_names[i]
         l2 = "bytes in flight, " + df_names[i]
         l3 = "rtt, " + df_names[i]
         l4 = "min rtt, " + df_names[i]
         l5 = "pacing (B/s), " + df_names[i]
         tdfs[i].plot.scatter(ax=axes[0], x="event_time", y="bytes_in_flight", s=15, marker=markers[i], xlabel="time(us)", ylabel="bytes", alpha=0.5, color=colors2[i], label=l2)
-        tdfs[i].plot.line(ax=axes[0], x="event_time", y="cwnd", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="bytes", color=colors1[i], label=l1)       
-        tdfs[i].plot.line(ax=axes[1], x="event_time", y="latest_rtt", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="us", color=colors1[i], label=l3)     
+        tdfs[i].plot.line(ax=axes[0], x="event_time", y="cwnd", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="bytes", color=colors1[i], label=l1)
+        tdfs[i].plot.line(ax=axes[1], x="event_time", y="latest_rtt", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="us", color=colors1[i], label=l3)
         tdfs[i].plot.line(ax=axes[1], x="event_time", y="min_rtt", linewidth=1, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="us", color=colors2[i], label=l4)
-        tdfs[i].plot.line(ax=axes[2], x="event_time", y="pacing_Bps", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="bytes", color=colors1[i], label=l5)       
+        tdfs[i].plot.line(ax=axes[2], x="event_time", y="pacing_Bps", linewidth=2, linestyle=dashes[i], alpha=0.75, xlabel="time(us)", ylabel="bytes", color=colors1[i], label=l5)
     #plt.legend(legends)
     if len(f_name) == 0:
         plt.show()
@@ -68,14 +68,14 @@ tdf_names = []
 for i in range(2, len(sys.argv)):
     trc = qlogparse.qlog_parse(sys.argv[i])
     tdf = pd.DataFrame(trc[0].cc_log, columns=qlogparse.cc_state.cc_headers())
-    tdf ['pacing_Bps'] = tdf['pacing_rate']/8
+    print("trace " + str(i - 1) + " has " + str(len(tdf)) + " events")
 
+    tdf ['pacing_Bps'] = tdf['pacing_rate']/8
     tdfs.append(tdf)
-    if i == 1:
+    if i == 2:
         tdf_names.append("main")
-    elif i == 2 and len(sys.argv) == 3:
+    elif i == 3 and len(sys.argv) == 4:
         tdf_names.append("background")
     else:
         tdf_names.append("background_" + str(i-1))
 trace_graphs(tdfs, tdf_names, f_name=sys.argv[1])
-

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qlogtools"
+version = "0.1.0"
+description = "Scripts for analyzing and visualizing qlog files"
+requires-python = ">=3.9"
+
+[project.optional-dependencies]
+graph = ["pandas", "matplotlib", "numpy"]
+
+# Shared library package in src/qlogtools, installed with "py -m pip install -e ."
+# so that scripts and tests can import it from any directory.
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*test.py"]

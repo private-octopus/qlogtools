@@ -10,15 +10,36 @@
 # - cumulative data
 #
 # we are getting these data from parsing the qlog file.
+#
+# Two syntaxes are supported:
+# - the new syntax (draft-ietf-quic-qlog-main-schema, quic-events): events are
+#   objects {time, name, data, path_id?}, times and RTTs in float milliseconds.
+# - the original syntax: events are arrays described by "event_fields",
+#   times and RTTs in integer microseconds.
+# All times and RTTs are converted to integer microseconds.
 
 import sys
 import json
-#import pandas as pd
-#import matplotlib.pyplot as plt
-#import numpy as np
+from datetime import datetime, timezone, timedelta
+
+def ms_to_us(v):
+    return int(round(float(v) * 1000))
+
+# Microseconds from the Unix epoch to the RFC 3339 "epoch" of a reference_time.
+def epoch_to_us(epoch):
+    us = 0
+    if isinstance(epoch, str) and epoch != "unknown":
+        dt = datetime.fromisoformat(epoch.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        us = (dt - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    return us
 
 class cc_state:
-    def __init__(self):
+    # Metrics defined in quic-events but not tracked here.
+    ignored_metrics = ['ssthresh', 'packets_in_flight', 'pto_count', 'rtt_variance']
+
+    def __init__(self, path_id=0):
         self.event_time = 0
         self.cwnd = 0
         self.bytes_in_flight = 0
@@ -27,24 +48,32 @@ class cc_state:
         self.min_rtt = 0
         self.latest_rtt = 0
         self.app_limited = 0
+        self.path_id = path_id
 
-    def cc_update(self, event_time, cc_data):
+    # rtt_in_ms is True for the new syntax, where RTTs are float milliseconds.
+    def cc_update(self, event_time, cc_data, rtt_in_ms=False):
         self.event_time = event_time
+        if rtt_in_ms:
+            rtt = ms_to_us
+        else:
+            rtt = int
         for x in cc_data:
-            if x == 'cwnd':
+            if x == 'cwnd' or x == 'congestion_window':
                 self.cwnd = int(cc_data[x])
             elif x == 'bytes_in_flight':
                 self.bytes_in_flight = int(cc_data[x])
             elif x == 'pacing_rate':
                 self.pacing_rate = int(cc_data[x])
             elif x == 'smoothed_rtt':
-                self.smoothed_rtt = int(cc_data[x])
+                self.smoothed_rtt = rtt(cc_data[x])
             elif x == 'min_rtt':
-                self.min_rtt = int(cc_data[x])
+                self.min_rtt = rtt(cc_data[x])
             elif x == 'latest_rtt':
-                self.latest_rtt = int(cc_data[x])
+                self.latest_rtt = rtt(cc_data[x])
             elif x == 'app_limited':
                 self.app_limited = int(cc_data[x])
+            elif x in cc_state.ignored_metrics:
+                pass
             else:
                 print("Unexpected cc element: " + x)
 
@@ -57,7 +86,8 @@ class cc_state:
             self.smoothed_rtt,
             self.min_rtt,
             self.latest_rtt,
-            self.app_limited ]
+            self.app_limited,
+            self.path_id ]
         return v
 
     def cc_headers():
@@ -69,7 +99,8 @@ class cc_state:
             'smoothed_rtt',
             'min_rtt',
             'latest_rtt',
-            'app_limited'
+            'app_limited',
+            'path_id'
         ]
         return headers
 
@@ -84,6 +115,11 @@ class data_sent:
         for x in ev_data:
             if x == 'byte_length':
                 self.bytes_sent = int(ev_data[x])
+            elif x == 'raw':
+                # quic:udp_datagrams_sent: one RawInfo per datagram
+                for r in ev_data[x]:
+                    if 'length' in r:
+                        self.bytes_sent += int(r['length'])
             else:
                 pass
 
@@ -105,6 +141,26 @@ class qlog_event:
         self.category = ""
         self.event = ""
         self.data = ""
+        self.path_id = 0
+        self.is_new_format = False
+
+    # New syntax: ev is an object; "quic:packet_sent" gives category "quic",
+    # event "packet_sent". The caller computes event_time from ev["time"].
+    def load_new_event(self, ev, event_time):
+        is_good = True
+        self.is_new_format = True
+        self.event_time = event_time
+        name = ev.get('name', "")
+        if ':' in name:
+            self.category, self.event = name.split(':', 1)
+        else:
+            self.event = name
+        self.data = ev.get('data', {})
+        self.path_id = ev.get('path_id', 0)
+        if not 'time' in ev or len(name) == 0:
+            print("error. Missing time or name in event: " + str(ev))
+            is_good = False
+        return is_good
 
     def load_event(self, ev, ef, reference_time):
         is_good = True
@@ -127,6 +183,30 @@ class qlog_event:
                     is_good = False
         return is_good
 
+    # Original syntax names that differ from the quic-events names.
+    old_names = {
+        ("recovery", "metrics_updated"): "recovery_metrics_updated",
+        ("transport", "datagram_sent"): "udp_datagrams_sent",
+        ("transport", "datagram_received"): "udp_datagrams_received" }
+
+    # quic-events name of the event (e.g. "packet_sent"), or "" if not a QUIC event.
+    def quic_event(self):
+        name = ""
+        if self.is_new_format:
+            if self.category == "quic":
+                name = self.event
+        elif (self.category, self.event) in qlog_event.old_names:
+            name = qlog_event.old_names[(self.category, self.event)]
+        elif self.category in ("transport", "recovery", "connectivity", "security"):
+            name = self.event
+        return name
+
+    def is_metrics_updated(self):
+        return self.quic_event() == "recovery_metrics_updated"
+
+    def is_datagram_sent(self):
+        return self.quic_event() == "udp_datagrams_sent"
+
     def print_event(self):
         print("[ " + str(self.event_time) + ", " + self.category + ", " + self.event + ", data ]")
 
@@ -134,77 +214,79 @@ class qlog_trace:
     def __init__(self):
         self.ef = []
         self.reference_time = 0
+        self.time_format = "relative_to_epoch"
         self.events = []
-        self.cc_state = cc_state()
+        self.cc_states = dict()
         self.cc_log = []
         self.data_sent = data_sent()
         self.sent_log = []
 
     def load_event_fields(self, ef):
         self.ef = ef
-        #print(str(ef))
 
     def load_common(self, cf):
         if "reference_time" in cf:
-            self.reference_time = int(cf["reference_time"])
-            #print("reference_time:" + str(self.reference_time))
-        else:
-            #print(str(cf))
-            pass
+            rt = cf["reference_time"]
+            if isinstance(rt, dict):
+                # New syntax: {clock_type, epoch}, epoch as RFC 3339 or "unknown"
+                self.reference_time = epoch_to_us(rt.get("epoch", "1970-01-01T00:00:00.000Z"))
+            else:
+                self.reference_time = int(rt)
+        if "time_format" in cf:
+            self.time_format = cf["time_format"]
+
+    def add_event(self, evx):
+        self.events.append(evx)
+        if evx.is_metrics_updated():
+            if not evx.path_id in self.cc_states:
+                self.cc_states[evx.path_id] = cc_state(evx.path_id)
+            cc = self.cc_states[evx.path_id]
+            cc.cc_update(evx.event_time, evx.data, evx.is_new_format)
+            self.cc_log.append(cc.cc_vector())
+        elif evx.is_datagram_sent():
+            self.data_sent.data_update(evx.event_time, evx.data)
+            self.sent_log.append(self.data_sent.data_vector())
+
+    def load_events(self, evts):
+        previous_ms = 0.0
+        for i in range(0, len(evts)):
+            evx = qlog_event()
+            if isinstance(evts[i], dict):
+                ms = float(evts[i].get('time', 0))
+                if self.time_format == "relative_to_previous_event":
+                    ms += previous_ms
+                previous_ms = ms
+                is_good = evx.load_new_event(evts[i], self.reference_time + ms_to_us(ms))
+            else:
+                is_good = evx.load_event(evts[i], self.ef, self.reference_time)
+            if not is_good:
+                print("Error load event " + str(i))
+                break
+            else:
+                self.add_event(evx)
 
     def load(self, trc):
-        for x in trc:
-            #print(x)
-            if x == "event_fields":
-                self.load_event_fields(trc[x])
-            elif x == "common_fields":
-                self.load_common(trc[x])
-            elif x == "events":
-                #print(str(len(trc[x])) + " events")
-                evts = trc[x]
-                for i in range(0, len(trc[x])):
-                    evx = qlog_event()
-                    if not evx.load_event(evts[i], self.ef, self.reference_time):
-                        print("Error load event " + str(i))
-                        break
-                    else:
-                        self.events.append(evx)
-                        if evx.category == "recovery" and evx.event == "metrics_updated":
-                            self.cc_state.cc_update(evx.event_time, evx.data)
-                            self.cc_log.append(self.cc_state.cc_vector())
-                        elif evx.category == "transport" and evx.event == "datagram_sent":
-                            self.data_sent.data_update(evx.event_time, evx.data)
-                            self.sent_log.append(self.data_sent.data_vector())
-
-                #print("Loaded " + str(len(self.events)) + " events.")
-                #print("Loaded " + str(len(self.cc_log)) + " cc_logs.")
-                #print("Loaded " + str(len(self.sent_log)) + " sent_logs.")
-            else:
-                #print("Other event:" + str(trc[x]))
-                pass
+        # common_fields and event_fields must be known before loading events
+        if "common_fields" in trc:
+            self.load_common(trc["common_fields"])
+        if "event_fields" in trc:
+            self.load_event_fields(trc["event_fields"])
+        if "events" in trc:
+            self.load_events(trc["events"])
 
 
 def qlog_parse(file_name):
     traces = []
     with open(file_name,"r") as F:
         qlog_object = json.load(F)
-        for x in qlog_object:
-            #print(x)
-            if x == "qlog_version":
-                #print(str(qlog_object[x]))
-                pass
-            elif x == "title":
-                #print(str(qlog_object[x]))
-                pass
-            elif x == "traces":
-                trcs = qlog_object[x]
-                for i in range(0, len(trcs)):
-                    #print("Traces[" + str(i) + "]:")
-                    trace = qlog_trace()
-                    trace.load(trcs[i])
-                    traces.append(trace)
-    #print("Loaded " + str(len(traces)) + " traces")
+        if "traces" in qlog_object:
+            trcs = qlog_object["traces"]
+            for i in range(0, len(trcs)):
+                trace = qlog_trace()
+                trace.load(trcs[i])
+                traces.append(trace)
     return traces
+
 
 
 # Analyse the qlog to compute the average and max RTT,

@@ -14,7 +14,7 @@
 import sys
 import os
 import json
-import qlogparse
+from qlogtools import qlogparse
 import time
 import concurrent.futures
 import traceback
