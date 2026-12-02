@@ -1,0 +1,21 @@
+﻿################################################################################
+# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
+################################################################################
+
+/scripts/__pycache__
+/.vs/slnx.sqlite-journal
+/.vs/slnx.sqlite
+/.vs/qlogtools/CopilotIndices/17.13.439.2385
+/.vs/qlogtools/FileContentIndex
+/.vs/qlogtools/v17/TestStore/0
+/.vs
+
+# editable install metadata
+*.egg-info/
+
+# test reports
+report.xml
+.pytest_cache/
+/src/qlogtools/__pycache__
+/tests/__pycache__
+/tmp
