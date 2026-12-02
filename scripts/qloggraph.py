@@ -71,11 +71,23 @@ for i in range(2, len(sys.argv)):
     print("trace " + str(i - 1) + " has " + str(len(tdf)) + " events")
 
     tdf ['pacing_Bps'] = tdf['pacing_rate']/8
-    tdfs.append(tdf)
+    # Zero means no sample yet: hide it so lines start at the first sample
+    for col in ['smoothed_rtt', 'min_rtt', 'latest_rtt', 'pacing_rate', 'pacing_Bps']:
+        tdf[col] = tdf[col].mask(tdf[col] == 0)
     if i == 2:
-        tdf_names.append("main")
+        name = "main"
     elif i == 3 and len(sys.argv) == 4:
-        tdf_names.append("background")
+        name = "background"
     else:
-        tdf_names.append("background_" + str(i-1))
+        name = "background_" + str(i-1)
+    # One series per path, so that multipath traces do not mix paths in one line
+    path_ids = sorted(tdf['path_id'].unique())
+    for path_id in path_ids:
+        tdfs.append(tdf[tdf['path_id'] == path_id])
+        if len(path_ids) > 1:
+            tdf_names.append(name + ", path " + str(path_id))
+        else:
+            tdf_names.append(name)
+if len(tdfs) > 5:
+    print("Only the first 5 of " + str(len(tdfs)) + " series are drawn")
 trace_graphs(tdfs, tdf_names, f_name=sys.argv[1])

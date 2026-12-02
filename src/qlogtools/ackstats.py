@@ -107,7 +107,11 @@ class ack_trace:
         for frame in evx.data.get('frames', []):
             if frame.get('frame_type', "") == 'ack_frequency':
                 self.packet_tolerance = frame.get('packet_tolerance', 0)
-                self.max_ack_delay = frame.get('max_ack_delay', 0)
+                if evx.is_new_format:
+                    # new syntax: delay in float ms
+                    self.max_ack_delay = qlogparse.ms_to_us(frame.get('max_ack_delay', 0))
+                else:
+                    self.max_ack_delay = frame.get('max_ack_delay', 0)
                 self.reordering_threshold = frame.get('reordering_threshold', 0)
 
     def load(self, trace):
