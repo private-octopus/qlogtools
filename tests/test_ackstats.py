@@ -1,7 +1,7 @@
 #
 # Unit tests of the "ackstats" library module.
 #
-# Run from the repo root with:  py -m unittest discover -s tests -v
+# Run from the repo root with:  py -m unittest discover -s tests -p "*test*.py" -v
 
 import json
 import os

@@ -37,3 +37,7 @@ and the server traces of a connection, and load them together.
 From the repository root, after `python -m pip install pytest`:
 
     python -m pytest -v
+
+or, without pytest, as the CI workflow does:
+
+    python -m unittest discover -s tests -p "*test*.py" -v
