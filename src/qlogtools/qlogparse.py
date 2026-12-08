@@ -207,6 +207,22 @@ class qlog_event:
     def is_datagram_sent(self):
         return self.quic_event() == "udp_datagrams_sent"
 
+    def is_packet_sent(self):
+        return self.quic_event() == "packet_sent"
+
+    def is_packet_lost(self):
+        return self.quic_event() == "packet_lost"
+
+    # Length of the packet in a packet_sent or packet_lost event, 0 if not logged.
+    def packet_length(self):
+        length = 0
+        raw = self.data.get('raw', {}) if isinstance(self.data, dict) else {}
+        if isinstance(raw, dict) and 'length' in raw:
+            length = int(raw['length'])
+        elif isinstance(self.data, dict) and 'packet_size' in self.data.get('header', {}):
+            length = int(self.data['header']['packet_size'])
+        return length
+
     def print_event(self):
         print("[ " + str(self.event_time) + ", " + self.category + ", " + self.event + ", data ]")
 
@@ -220,6 +236,8 @@ class qlog_trace:
         self.cc_log = []
         self.data_sent = data_sent()
         self.sent_log = []
+        self.nb_packets_sent = 0
+        self.lost_log = []
 
     def load_event_fields(self, ef):
         self.ef = ef
@@ -246,6 +264,11 @@ class qlog_trace:
         elif evx.is_datagram_sent():
             self.data_sent.data_update(evx.event_time, evx.data)
             self.sent_log.append(self.data_sent.data_vector())
+        elif evx.is_packet_sent():
+            self.nb_packets_sent += 1
+        elif evx.is_packet_lost():
+            trigger = evx.data.get('trigger', "") if isinstance(evx.data, dict) else ""
+            self.lost_log.append([evx.event_time, evx.packet_length(), trigger])
 
     def load_events(self, evts):
         previous_ms = 0.0
@@ -289,8 +312,8 @@ def qlog_parse(file_name):
 
 
 
-# Analyse the qlog to compute the average and max RTT,
-# the duration of the connection and the average send rate in bits per second.
+# Analyse the qlog to compute the average and max RTT, the duration of the
+# connection, the average send rate in bits per second, and the packet losses.
 
 class connection_stats:
     def __init__(self):
@@ -302,9 +325,15 @@ class connection_stats:
         self.start = 0
         self.end = 0
         self.sent_log = []
+        self.nb_sent = 0
+        self.nb_lost = 0
+        self.bytes_lost = 0
+        self.loss_rate = 0.0
+        self.lost_by_trigger = dict()
 
     def load_qlog(self, qlog_file):
         trc = qlog_parse(qlog_file)
+        self.max_rtt = 0
         rtt_sum2 = 0
         rtt_sum = 0
         rtt_nb = 0
@@ -343,6 +372,15 @@ class connection_stats:
             self.start = start
             self.end = end
             self.sent_log = tre.sent_log
+
+            self.nb_sent = tre.nb_packets_sent
+            self.nb_lost = len(tre.lost_log)
+            self.bytes_lost = 0
+            self.lost_by_trigger = dict()
+            for ev in tre.lost_log:
+                self.bytes_lost += ev[1]
+                self.lost_by_trigger[ev[2]] = self.lost_by_trigger.get(ev[2], 0) + 1
+            self.loss_rate = self.nb_lost / self.nb_sent if self.nb_sent > 0 else 0.0
 
             # we only process the first trace in a set
             break
