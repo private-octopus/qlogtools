@@ -88,6 +88,20 @@ class TestNewFormat(unittest.TestCase):
         self.assertGreater(cst.avg_rtt, 20000)
         self.assertGreater(cst.duration, 0)
         self.assertGreater(cst.send_rate, 0)
+        self.assertEqual(cst.nb_sent, count_events(ECN_REF, "quic:packet_sent"))
+        self.assertEqual(cst.nb_lost, 2)
+        self.assertEqual(cst.bytes_lost, 2848)
+        self.assertEqual(cst.lost_by_trigger, {"repeat": 2})
+        self.assertAlmostEqual(cst.loss_rate, 2 / cst.nb_sent)
+
+    def test_connection_stats_reused(self):
+        # One object is reused for each run of a test: values must not carry over.
+        cst = qlogparse.connection_stats()
+        cst.load_qlog(MULTIPATH_REF)
+        cst.load_qlog(ECN_REF)
+        other = qlogparse.connection_stats()
+        other.load_qlog(ECN_REF)
+        self.assertEqual((cst.max_rtt, cst.nb_lost, cst.lost_by_trigger), (other.max_rtt, other.nb_lost, other.lost_by_trigger))
 
 
 class TestMultipath(unittest.TestCase):
@@ -125,6 +139,16 @@ class TestSyntaxVariants(unittest.TestCase):
         self.assertEqual(traces[0].cc_log[0][:2], [1010, 15360])
         self.assertEqual(traces[0].cc_log[0][6], 21662)
         self.assertEqual(traces[0].sent_log, [[1020, 1252]])
+
+    def test_original_syntax_losses(self):
+        traces = parse_inline({"qlog_version": "draft-01", "traces": [{
+            "common_fields": {"reference_time": "1000"},
+            "event_fields": ["relative_time", "category", "event", "data"],
+            "events": [
+                [10, "transport", "packet_sent", {"packet_type": "1RTT", "header": {"packet_number": 7, "packet_size": 1252}}],
+                [20, "recovery", "packet_lost", {"packet_type": "1RTT", "packet_number": 7, "trigger": "timer"}]]}]})
+        self.assertEqual(traces[0].nb_packets_sent, 1)
+        self.assertEqual(traces[0].lost_log, [[1020, 0, "timer"]])
 
     def test_relative_to_previous_event(self):
         traces = parse_inline({"traces": [{
