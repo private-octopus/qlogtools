@@ -1,7 +1,7 @@
 #
 # Unit tests of the "qlogparse" library module.
 #
-# Run from the repo root with:  py -m unittest discover -s tests -v
+# Run from the repo root with:  py -m unittest discover -s tests -p "*test*.py" -v
 # (requires "py -m pip install -e ." once, so that qlogparse is importable)
 #
 # The traces in data/ use the new qlog syntax (main schema draft 15, QUIC
