@@ -16,6 +16,10 @@ graph = ["pandas", "matplotlib", "numpy"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The viewer page is package data, read by qlogview.build_html()
+[tool.setuptools.package-data]
+qlogtools = ["viewer/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py", "*test.py"]

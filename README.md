@@ -25,6 +25,24 @@ This writes `<trace>.old.qlog`, which QVIS can load. A second argument sets
 another output name. For the sequence (ladder) view, convert both the client
 and the server traces of a connection, and load them together.
 
+## Interactive viewer
+
+`scripts/qlogview.py <qlog file or directory> ...` shows the traces in the
+default browser. The page embeds the traces and needs no server or network;
+it is written in the `qlogview` folder of the system temp directory. With
+`-o view.html` the page is saved there instead of shown (add `--open` to show
+it too). Client and server traces with the same ODCID form a connection.
+
+- Congestion view: cwnd, bytes in flight, pacing rate and RTT of each trace,
+  with C4 state changes, losses and CE marks below. Drag to zoom on a time
+  slice, use the overview strip or the wheel to move, double-click to reset.
+- Ladder view: client on the left, server on the right, one arrow per packet
+  from its send time to its receive time, with a short list of its frames.
+  Click a packet or an event to see its content.
+
+The page `src/qlogtools/viewer/qlogview.html` can also be opened as is, and
+loads qlog files picked or dropped on it.
+
 ## Other scripts
 
 - `scripts/qloggraph.py <output.png> <qlog file> [<qlog file> ...]`: graph of
