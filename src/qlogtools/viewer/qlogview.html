@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>qlog viewer</title>
+<style>
+  :root { --bg: #fff; --fg: #222; --muted: #777; --grid: #e6e6e6; --panel: #f6f6f6; --sel: rgba(60, 120, 220, 0.15); }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px system-ui, sans-serif; color: var(--fg); background: var(--bg); height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; gap: 12px; align-items: center; padding: 6px 10px; border-bottom: 1px solid #ccc; background: var(--panel); flex-wrap: wrap; }
+  header .tabs button { padding: 4px 12px; border: 1px solid #bbb; background: #fff; cursor: pointer; }
+  header .tabs button.active { background: #2b6cd4; color: #fff; border-color: #2b6cd4; }
+  #status { color: var(--muted); }
+  main { flex: 1; display: flex; min-height: 0; overflow: auto; }
+  .view { flex: 1; display: none; min-width: 0; min-height: 0; }
+  .view.active { display: flex; }
+  #congestion { flex-direction: column; }
+  #traces { display: flex; gap: 12px; flex-wrap: wrap; padding: 4px 10px; }
+  #traces label { cursor: pointer; white-space: nowrap; }
+  #traces .swatch { display: inline-block; width: 10px; height: 10px; margin: 0 3px; vertical-align: middle; }
+  #ccwrap { flex: 1; position: relative; min-height: 300px; }
+  #cc, #ladder-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #tip { position: absolute; pointer-events: none; background: rgba(255,255,255,0.95); border: 1px solid #aaa; padding: 4px 6px; font: 12px monospace; white-space: pre; display: none; z-index: 2; }
+  #ladder { flex-direction: row; }
+  #ladder-main { flex: 1 1 300px; display: flex; flex-direction: column; min-width: 240px; }
+  #ladder-bar { display: flex; gap: 8px; align-items: center; padding: 4px 10px; flex-wrap: wrap; }
+  #ladder-wrap { flex: 1; position: relative; min-height: 200px; }
+  #details { flex: 0 1 340px; min-width: 160px; border-left: 1px solid #ccc; overflow: auto; padding: 6px; font: 12px monospace; white-space: pre-wrap; background: var(--panel); }
+  .hint { color: var(--muted); }
+  #drop { position: fixed; inset: 0; background: rgba(43,108,212,0.15); border: 4px dashed #2b6cd4; display: none; z-index: 10; align-items: center; justify-content: center; font-size: 24px; }
+  input[type=number] { width: 90px; }
+  /* narrow windows: details below the ladder */
+  @media (max-width: 720px) {
+    #ladder { flex-direction: column; }
+    #details { flex: 0 0 30%; min-width: 0; border-left: none; border-top: 1px solid #ccc; }
+    #ladder-main { flex: 1 1 auto; min-width: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <strong>qlog viewer</strong>
+  <label>Open qlog files <input type="file" id="files" multiple accept=".qlog,.sqlog,.json"></label>
+  <span class="tabs"><button id="tab-congestion" class="active">Congestion</button><button id="tab-ladder">Ladder</button></span>
+  <span id="status">No trace loaded: open files or drop them here.</span>
+</header>
+<main>
+  <section id="congestion" class="view active">
+    <div id="traces"></div>
+    <div class="hint" style="padding: 0 10px">Drag to zoom on a time slice, wheel to zoom around the cursor, shift+drag to pan, double-click to show everything. Click to pick a time, then "Ladder at" to see its packets.
+      <button id="to-ladder" disabled>Ladder at -</button></div>
+    <div id="ccwrap"><canvas id="cc"></canvas><div id="tip"></div></div>
+  </section>
+  <section id="ladder" class="view">
+    <div id="ladder-main">
+      <div id="ladder-bar">
+        Connection <select id="conn"></select>
+        Go to time (ms) <input type="number" id="goto" step="any">
+        Scale <button id="zoom-in">+</button><button id="zoom-out">-</button> <span id="scale"></span>
+        <span class="hint">Wheel to scroll, ctrl+wheel to zoom, click a packet or event for details.</span>
+      </div>
+      <div id="ladder-wrap"><canvas id="ladder-canvas"></canvas></div>
+    </div>
+    <div id="details">Click a packet arrow or an event to see its content.</div>
+  </section>
+</main>
+<div id="drop">Drop qlog files</div>
+<!--QLOG_EMBEDDED-->
+<script>
+"use strict";
+const COLORS = ["#2b6cd4", "#d4552b", "#2ba84a", "#9b3fc4", "#c49a1f", "#1fa7b5", "#c42b7a", "#555555"];
+const C4_STATES = ["initial", "recovery", "cruising", "probing", "pushing", "resuming"];
+
+/* ---------- Parsing ---------- */
+
+function parseEpoch(epoch) {
+  /* "1970-01-01T00:00:00.011001Z": keep the microseconds that Date.parse would drop */
+  let ms = 0;
+  if (typeof epoch === "string") {
+    const m = epoch.match(/^(.*T\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$/);
+    if (m) {
+      ms = Date.parse(m[1] + (m[3] || "Z"));
+      if (m[2]) { ms += parseFloat("0" + m[2]) * 1000; }
+    } else {
+      ms = Date.parse(epoch);
+    }
+  } else if (typeof epoch === "number") {
+    ms = epoch;
+  }
+  return isNaN(ms) ? 0 : ms;
+}
+
+function splitRecords(text) {
+  /* qlog JSON file, or JSON-SEQ (RS separated records) */
+  const t = text.trim();
+  if (t.charCodeAt(0) === 0x1e || (t.indexOf("\u001e") >= 0)) {
+    return t.split("\u001e").filter(s => s.trim().length > 0).map(s => JSON.parse(s));
+  }
+  return [JSON.parse(t)];
+}
+
+function packetSpace(header) {
+  const pt = (header && header.packet_type) || "";
+  if (pt === "initial") { return "I"; }
+  if (pt === "handshake") { return "H"; }
+  return "A";
+}
+
+function frameSummary(f) {
+  const t = f.frame_type || "?";
+  switch (t) {
+    case "ack": {
+      const r = f.acked_ranges || [];
+      let s = "ACK";
+      if (r.length > 0) { s += "[" + r[r.length - 1][0] + "-" + r[0][r[0].length - 1] + (r.length > 1 ? " +" + (r.length - 1) : "") + "]"; }
+      if (f.ce) { s += " ce=" + f.ce; }
+      return s;
+    }
+    case "stream": return "S" + f.stream_id + "@" + f.offset + "+" + (f.length !== undefined ? f.length : (f.raw && f.raw.length)) + (f.fin ? " FIN" : "");
+    case "crypto": return "CRYPTO@" + f.offset;
+    case "padding": return "PAD";
+    case "ping": return "PING";
+    case "max_data": return "MAX_DATA";
+    case "max_stream_data": return "MAX_SD";
+    case "datagram": return "DGRAM";
+    default: return t.toUpperCase();
+  }
+}
+
+function packetLabel(ev) {
+  const h = ev.data.header || {};
+  const frames = ev.data.frames || [];
+  const counts = new Map();
+  const parts = [];
+  for (const f of frames) {
+    if (f.frame_type === "padding") { continue; }
+    if (f.frame_type === "stream" && frames.length > 3) {
+      counts.set("stream", (counts.get("stream") || 0) + 1);
+      continue;
+    }
+    parts.push(frameSummary(f));
+  }
+  if (counts.get("stream")) { parts.push(counts.get("stream") + "xSTREAM"); }
+  return (h.packet_type || "?") + " " + (h.packet_number !== undefined ? h.packet_number : "?") + ": " + parts.join(" ");
+}
+
+function eventName(ev) {
+  let n = ev.name || ((ev.category || "") + ":" + (ev.event || ""));
+  const i = n.indexOf(":");
+  return i >= 0 ? n.substring(i + 1) : n;
+}
+
+function loadTrace(fileName, trc, index) {
+  const cf = trc.common_fields || {};
+  const vp = trc.vantage_point || {};
+  const timeFormat = cf.time_format || "relative_to_epoch";
+  let t0 = 0;
+  if (cf.reference_time !== undefined) {
+    t0 = (typeof cf.reference_time === "object") ? parseEpoch(cf.reference_time.epoch) : Number(cf.reference_time);
+  }
+  const tr = {
+    file: fileName, index, title: trc.title || fileName, vantage: vp.type || "unknown",
+    odcid: cf.odcid || cf.group_id || "", t0, events: trc.events || [],
+    m: { t: [], cwnd: [], bif: [], pacing: [], srtt: [], minrtt: [], latest: [] },
+    states: [], losses: [], ceAcked: [], ceReceived: [], sent: [], recv: [], tmin: Infinity, tmax: -Infinity
+  };
+  const last = { cwnd: NaN, bif: NaN, pacing: NaN, srtt: NaN, minrtt: NaN, latest: NaN };
+  const ceMax = new Map();
+  let lastEcn = null;
+  let t = 0;
+  for (let i = 0; i < tr.events.length; i++) {
+    const ev = tr.events[i];
+    const rawTime = Number(ev.time || 0);
+    t = (timeFormat === "delta" || timeFormat === "relative_to_previous_event") ? t + rawTime : rawTime;
+    const at = t0 + t;
+    ev._t = at;
+    ev._i = i;
+    if (at < tr.tmin) { tr.tmin = at; }
+    if (at > tr.tmax) { tr.tmax = at; }
+    const name = eventName(ev);
+    const d = ev.data || {};
+    if (name === "recovery_metrics_updated" || name === "metrics_updated") {
+      if (d.congestion_window !== undefined) { last.cwnd = d.congestion_window; }
+      if (d.bytes_in_flight !== undefined) { last.bif = d.bytes_in_flight; }
+      if (d.pacing_rate !== undefined) { last.pacing = d.pacing_rate / 1e6; }
+      if (d.smoothed_rtt !== undefined) { last.srtt = d.smoothed_rtt; }
+      if (d.min_rtt !== undefined) { last.minrtt = d.min_rtt; }
+      if (d.latest_rtt !== undefined) { last.latest = d.latest_rtt; }
+      tr.m.t.push(at); tr.m.cwnd.push(last.cwnd); tr.m.bif.push(last.bif); tr.m.pacing.push(last.pacing);
+      tr.m.srtt.push(last.srtt); tr.m.minrtt.push(last.minrtt); tr.m.latest.push(d.latest_rtt !== undefined ? d.latest_rtt : NaN);
+    } else if (name === "congestion_state_updated") {
+      tr.states.push({ t: at, from: d.old, to: d.new, param: d.cc_param, ev });
+    } else if (name === "packet_lost") {
+      const h = d.header || {};
+      tr.losses.push({ t: at, pn: h.packet_number, space: packetSpace(h), ev });
+    } else if (name === "packet_sent" || name === "packet_received") {
+      const h = d.header || {};
+      const p = { t: at, pn: h.packet_number, space: packetSpace(h), len: (d.raw && d.raw.length) || 0, ev, peer: null };
+      if (name === "packet_sent") { tr.sent.push(p); } else { tr.recv.push(p); }
+      if (name === "packet_received") {
+        for (const f of d.frames || []) {
+          if (f.frame_type === "ack" && f.ce !== undefined) {
+            const sp = p.space;
+            const prev = ceMax.has(sp) ? ceMax.get(sp) : 0;
+            if (f.ce > prev) { tr.ceAcked.push({ t: at, n: f.ce - prev, ev }); ceMax.set(sp, f.ce); }
+          }
+        }
+      }
+    } else if (name === "udp_datagrams_received" || name === "datagrams_received") {
+      /* picoquic logs the ECN codepoint only when it changes: keep the last one */
+      const ecn = d.ecn || [];
+      const nb = Math.max((d.raw || []).length, ecn.length, 1);
+      let n = 0;
+      for (let k = 0; k < nb; k++) {
+        if (k < ecn.length) { lastEcn = ecn[k]; }
+        if (lastEcn === "CE") { n++; }
+      }
+      if (n > 0) { tr.ceReceived.push({ t: at, n, ev }); }
+    }
+  }
+  return tr;
+}
+
+function loadFileText(fileName, text, traces) {
+  const recs = splitRecords(text);
+  if (recs.length === 1 && recs[0].traces) {
+    for (const trc of recs[0].traces) { traces.push(loadTrace(fileName, trc, traces.length)); }
+  } else {
+    /* JSON-SEQ: header record, then events */
+    const head = recs[0];
+    const trc = head.trace || {};
+    trc.events = recs.slice(1);
+    traces.push(loadTrace(fileName, trc, traces.length));
+  }
+}
+
+/* Match sent and received packets of the client and server traces of a connection */
+function matchPackets(client, server) {
+  if (!client || !server) { return; }
+  const link = (from, to) => {
+    const queue = new Map();
+    for (const p of to.recv) {
+      const k = p.space + ":" + p.pn;
+      if (!queue.has(k)) { queue.set(k, []); }
+      queue.get(k).push(p);
+    }
+    for (const p of from.sent) {
+      const q = queue.get(p.space + ":" + p.pn);
+      if (q && q.length > 0) { const r = q.shift(); p.peer = r; r.peer = p; }
+    }
+  };
+  link(client, server);
+  link(server, client);
+}
+
+/* ---------- State ---------- */
+
+const S = { traces: [], conns: [], origin: 0, view: null, full: null, cursor: null, visible: new Set() };
+
+function resetModel() {
+  S.origin = Math.min(...S.traces.map(t => t.tmin).filter(isFinite));
+  const tmax = Math.max(...S.traces.map(t => t.tmax).filter(isFinite));
+  S.full = [0, Math.max(tmax - S.origin, 1)];
+  S.view = S.full.slice();
+  /* show the traces that send data, not those that mostly send ACKs */
+  const bytes = S.traces.map(t => t.sent.reduce((a, p) => a + p.len, 0));
+  const maxBytes = Math.max(...bytes, 1);
+  S.visible = new Set(S.traces.filter((t, i) => bytes[i] >= maxBytes / 10 || t.m.t.length === 0 && t.sent.length === 0).map(t => t.index));
+  /* connections: client and server traces with the same ODCID */
+  const byId = new Map();
+  for (const t of S.traces) {
+    const k = t.odcid || ("trace" + t.index);
+    if (!byId.has(k)) { byId.set(k, { id: k, client: null, server: null, other: [] }); }
+    const c = byId.get(k);
+    if (t.vantage === "client" && !c.client) { c.client = t; } else if (t.vantage === "server" && !c.server) { c.server = t; } else { c.other.push(t); }
+  }
+  S.conns = [...byId.values()];
+  for (const c of S.conns) { matchPackets(c.client, c.server); }
+  buildTraceList();
+  buildConnList();
+  const nbPackets = S.traces.reduce((a, t) => a + t.sent.length, 0);
+  document.getElementById("status").textContent = S.traces.length + " traces, " + S.conns.length + " connections, " + nbPackets + " packets sent, " + (S.full[1] / 1000).toFixed(3) + " s";
+  drawCongestion();
+  ladder.reset();
+}
+
+function traceName(t) {
+  const f = t.file.replace(/\.s?qlog$/, "");
+  return t.vantage + " " + (t.odcid ? t.odcid.substring(0, 8) : "") + (f.length > 30 ? " ..." + f.substring(f.length - 20) : " " + f);
+}
+
+function buildTraceList() {
+  const div = document.getElementById("traces");
+  div.innerHTML = "";
+  for (const t of S.traces) {
+    const l = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = S.visible.has(t.index);
+    cb.onchange = () => { if (cb.checked) { S.visible.add(t.index); } else { S.visible.delete(t.index); } drawCongestion(); };
+    const sw = document.createElement("span");
+    sw.className = "swatch"; sw.style.background = COLORS[t.index % COLORS.length];
+    l.append(cb, sw, document.createTextNode(traceName(t)));
+    div.append(l);
+  }
+}
+
+/* ---------- Drawing helpers ---------- */
+
+function lowerBound(arr, v, key) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if ((key ? arr[mid][key] : arr[mid]) < v) { lo = mid + 1; } else { hi = mid; } }
+  return lo;
+}
+
+function setupCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function niceTicks(lo, hi, n) {
+  const span = hi - lo;
+  if (!(span > 0)) { return [lo]; }
+  const raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map(x => x * mag).find(x => x >= raw);
+  const out = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) { out.push(v); }
+  return out;
+}
+
+function fmt(v) {
+  if (!isFinite(v)) { return "-"; }
+  const a = Math.abs(v);
+  if (a >= 1e9) { return (v / 1e9).toFixed(2) + "G"; }
+  if (a >= 1e6) { return (v / 1e6).toFixed(2) + "M"; }
+  if (a >= 1e3) { return (v / 1e3).toFixed(1) + "k"; }
+  return (a >= 10 ? v.toFixed(0) : v.toFixed(2));
+}
+
+/* Step line, at most two points per pixel column */
+function drawSeries(ctx, ts, vs, x, y, i0, i1, style) {
+  ctx.strokeStyle = style.color; ctx.fillStyle = style.color; ctx.lineWidth = style.width || 1.2;
+  if (style.dots) {
+    let lastPx = -1;
+    for (let i = i0; i < i1; i++) {
+      const v = vs[i]; if (!isFinite(v)) { continue; }
+      const px = x(ts[i]);
+      if (i1 - i0 > 4000 && Math.floor(px) === lastPx) { continue; }
+      lastPx = Math.floor(px);
+      ctx.fillRect(px - 1, y(v) - 1, 2, 2);
+    }
+    return;
+  }
+  ctx.beginPath();
+  let started = false, col = -Infinity, cmin = 0, cmax = 0, prevY = 0;
+  const flush = () => { if (started) { ctx.lineTo(col, y(cmin)); ctx.lineTo(col, y(cmax)); } };
+  for (let i = Math.max(i0 - 1, 0); i < Math.min(i1 + 1, ts.length); i++) {
+    const v = vs[i]; if (!isFinite(v)) { continue; }
+    const px = Math.round(x(ts[i]));
+    if (!started) { ctx.moveTo(px, y(v)); started = true; col = px; cmin = cmax = v; prevY = v; continue; }
+    if (px === col) { cmin = Math.min(cmin, v); cmax = Math.max(cmax, v); }
+    else { flush(); ctx.lineTo(px, y(prevY)); col = px; cmin = cmax = v; }
+    prevY = v;
+  }
+  flush();
+  ctx.stroke();
+}
+
+/* ---------- Congestion view ---------- */
+
+const PANELS = [
+  { key: "bytes", title: "cwnd (line), bytes in flight (light), CE (orange triangles), losses (red dots)", series: [["cwnd", {}], ["bif", { alpha: 0.45 }]] },
+  { key: "rate", title: "pacing rate (Mbit/s)", series: [["pacing", {}]] },
+  { key: "rtt", title: "smoothed RTT (line), min RTT (dashed), samples (dots), ms", series: [["srtt", {}], ["minrtt", { dash: true }], ["latest", { dots: true, alpha: 0.5 }]] },
+];
+const LAYOUT = { left: 70, right: 16, top: 6, overview: 34, gap: 18, lane: 20, axis: 22 };
+let ccGeom = null;
+
+function visibleTraces() { return S.traces.filter(t => S.visible.has(t.index)); }
+
+function drawCongestion() {
+  const canvas = document.getElementById("cc");
+  const { ctx, w, h } = setupCanvas(canvas);
+  if (!S.view) { return; }
+  const L = LAYOUT;
+  const plotW = w - L.left - L.right;
+  const eventsH = L.lane * Math.max(visibleTraces().length, 1);
+  const panelH = Math.max(60, (h - L.top - L.overview - L.gap * (PANELS.length + 1) - eventsH - L.axis) / PANELS.length);
+  const geom = { panels: [], plotW, x0: L.left };
+  let yTop = L.top;
+  /* overview: whole time range, cwnd of each trace, selection box */
+  const ox = t => L.left + (t - S.full[0]) / (S.full[1] - S.full[0]) * plotW;
+  geom.overview = { y: yTop, h: L.overview };
+  ctx.fillStyle = "#fafafa"; ctx.fillRect(L.left, yTop, plotW, L.overview);
+  for (const tr of visibleTraces()) {
+    let vmax = 0; for (const v of tr.m.cwnd) { if (isFinite(v) && v > vmax) { vmax = v; } }
+    const oy = v => yTop + L.overview - 2 - (v / (vmax || 1)) * (L.overview - 4);
+    drawSeries(ctx, tr.m.t.map(t => t - S.origin), tr.m.cwnd, ox, oy, 0, tr.m.t.length, { color: COLORS[tr.index % COLORS.length], width: 1 });
+  }
+  ctx.fillStyle = "rgba(60,120,220,0.18)";
+  ctx.fillRect(ox(S.view[0]), yTop, Math.max(2, ox(S.view[1]) - ox(S.view[0])), L.overview);
+  ctx.strokeStyle = "#999"; ctx.strokeRect(L.left, yTop, plotW, L.overview);
+  ctx.fillStyle = "#555"; ctx.fillText("overview", 8, yTop + 20);
+  yTop += L.overview + L.gap;
+
+  const x = t => L.left + (t - S.view[0]) / (S.view[1] - S.view[0]) * plotW;
+  geom.x = x;
+  for (const p of PANELS) {
+    /* y range over the visible time slice */
+    let vmax = 0;
+    for (const tr of visibleTraces()) {
+      const ts = tr.m.t, i0 = lowerBound(ts, S.view[0] + S.origin), i1 = lowerBound(ts, S.view[1] + S.origin);
+      for (const [k] of p.series) { const vs = tr.m[k]; for (let i = Math.max(0, i0 - 1); i < Math.min(i1 + 1, ts.length); i++) { if (isFinite(vs[i]) && vs[i] > vmax) { vmax = vs[i]; } } }
+    }
+    vmax = vmax > 0 ? vmax * 1.08 : 1;
+    const y = v => yTop + panelH - (v / vmax) * panelH;
+    geom.panels.push({ key: p.key, y0: yTop, h: panelH, y, vmax });
+    ctx.strokeStyle = "#ddd"; ctx.fillStyle = "#666"; ctx.lineWidth = 1;
+    for (const v of niceTicks(0, vmax, 4)) { ctx.beginPath(); ctx.moveTo(L.left, y(v)); ctx.lineTo(L.left + plotW, y(v)); ctx.stroke(); ctx.fillText(fmt(v), 6, y(v) + 4); }
+    ctx.save(); ctx.beginPath(); ctx.rect(L.left, yTop, plotW, panelH); ctx.clip();
+    for (const tr of visibleTraces()) {
+      const ts = tr.m.t.map(t => t - S.origin);
+      const i0 = lowerBound(ts, S.view[0]), i1 = lowerBound(ts, S.view[1]);
+      for (const [k, st] of p.series) {
+        ctx.globalAlpha = st.alpha || 1; ctx.setLineDash(st.dash ? [4, 3] : []);
+        drawSeries(ctx, ts, tr.m[k], x, y, i0, i1, { color: COLORS[tr.index % COLORS.length], dots: st.dots });
+      }
+      ctx.globalAlpha = 1; ctx.setLineDash([]);
+      if (p.key === "bytes") { drawLossDots(ctx, tr, x, y); }
+    }
+    ctx.restore();
+    ctx.strokeStyle = "#999"; ctx.strokeRect(L.left, yTop, plotW, panelH);
+    ctx.fillStyle = "#333"; ctx.fillText(p.title, L.left + 6, yTop + 12);
+    yTop += panelH + L.gap;
+  }
+  /* event lanes: state changes, losses, CE */
+  geom.events = { y0: yTop, h: eventsH };
+  const lanes = visibleTraces();
+  const laneH = L.lane;
+  ctx.strokeStyle = "#999"; ctx.strokeRect(L.left, yTop, plotW, eventsH);
+  lanes.forEach((tr, li) => { ctx.fillStyle = COLORS[tr.index % COLORS.length]; ctx.fillText(tr.vantage + " events", 4, yTop + li * laneH + 14); });
+  ctx.save(); ctx.beginPath(); ctx.rect(L.left, yTop, plotW, eventsH); ctx.clip();
+  lanes.forEach((tr, li) => {
+    const ly = yTop + li * laneH;
+    ctx.fillStyle = COLORS[tr.index % COLORS.length]; ctx.globalAlpha = 0.08; ctx.fillRect(L.left, ly, plotW, laneH); ctx.globalAlpha = 1;
+    const marks = (arr, color, hgt) => {
+      const i0 = lowerBound(arr, S.view[0] + S.origin, "t"), i1 = lowerBound(arr, S.view[1] + S.origin, "t");
+      ctx.fillStyle = color;
+      for (let i = i0; i < i1; i++) { ctx.fillRect(x(arr[i].t - S.origin) - 0.5, ly + laneH - hgt, 1.5, hgt); }
+    };
+    marks(tr.losses, "#d00", laneH * 0.6);
+    marks(tr.ceAcked, "#e08a00", laneH * 0.4);
+    marks(tr.ceReceived, "#e08a00", laneH * 0.4);
+    const s0 = lowerBound(tr.states, S.view[0] + S.origin, "t"), s1 = lowerBound(tr.states, S.view[1] + S.origin, "t");
+    let lastLabel = -1e9;
+    for (let i = Math.max(0, s0 - 1); i < s1; i++) {
+      const st = tr.states[i], px = Math.max(L.left, x(st.t - S.origin));
+      ctx.fillStyle = COLORS[tr.index % COLORS.length];
+      ctx.fillRect(px, ly, 1, laneH * 0.5);
+      if (px - lastLabel > 54) { ctx.fillStyle = "#222"; ctx.fillText(stateName(st.to), px + 2, ly + 10); lastLabel = px; }
+    }
+  });
+  ctx.restore();
+  yTop += eventsH;
+  /* time axis */
+  ctx.fillStyle = "#333"; ctx.strokeStyle = "#999";
+  for (const v of niceTicks(S.view[0], S.view[1], 8)) {
+    const px = x(v); ctx.beginPath(); ctx.moveTo(px, yTop); ctx.lineTo(px, yTop + 4); ctx.stroke();
+    ctx.fillText(fmtTime(v), px - 16, yTop + 15);
+  }
+  if (S.cursor !== null && S.cursor >= S.view[0] && S.cursor <= S.view[1]) {
+    ctx.strokeStyle = "#000"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x(S.cursor), L.top + L.overview + L.gap); ctx.lineTo(x(S.cursor), yTop); ctx.stroke(); ctx.setLineDash([]);
+  }
+  ctx.fillText("time (ms)", L.left + plotW - 60, yTop + 15);
+  geom.yAxis = yTop;
+  ccGeom = geom;
+}
+
+/* CE marks (orange triangles) and losses (red dots) on the bytes in flight line, edged with the trace color */
+function drawLossDots(ctx, tr, x, y) {
+  const marks = (arr, color, shape) => {
+    const i0 = lowerBound(arr, S.view[0] + S.origin, "t"), i1 = lowerBound(arr, S.view[1] + S.origin, "t");
+    ctx.fillStyle = color; ctx.strokeStyle = COLORS[tr.index % COLORS.length]; ctx.lineWidth = 1;
+    for (let i = i0; i < i1; i++) {
+      const t = arr[i].t - S.origin, v = valueAt(tr, "bif", t);
+      if (!isFinite(v)) { continue; }
+      const px = x(t), py = y(v);
+      ctx.beginPath();
+      if (shape === "triangle") { ctx.moveTo(px, py - 4); ctx.lineTo(px + 3.5, py + 2.5); ctx.lineTo(px - 3.5, py + 2.5); ctx.closePath(); }
+      else { ctx.arc(px, py, 3.5, 0, 2 * Math.PI); }
+      ctx.fill(); ctx.stroke();
+    }
+  };
+  /* sender: CE reported in ACKs; receiver: CE marked datagrams */
+  marks(tr.ceAcked, "#ff9900", "triangle");
+  marks(tr.ceReceived, "#ff9900", "triangle");
+  marks(tr.losses, "#e00000", "dot");
+}
+
+function stateName(s) {
+  const n = Number(s);
+  return (Number.isInteger(n) && n >= 0 && n < C4_STATES.length) ? C4_STATES[n] : String(s);
+}
+
+function fmtTime(ms) { return Math.abs(ms) >= 1000 ? (ms / 1000).toFixed(3) + "s" : ms.toFixed(1); }
+
+/* value of a forward filled series at time t */
+function valueAt(tr, key, t) {
+  const i = lowerBound(tr.m.t, t + S.origin + 1e-9) - 1;
+  return i >= 0 ? tr.m[key][i] : NaN;
+}
+
+function congestionTip(mx, my) {
+  if (!ccGeom || mx < ccGeom.x0 || mx > ccGeom.x0 + ccGeom.plotW) { return null; }
+  const t = S.view[0] + (mx - ccGeom.x0) / ccGeom.plotW * (S.view[1] - S.view[0]);
+  const lines = ["t = " + t.toFixed(3) + " ms"];
+  for (const tr of visibleTraces()) {
+    const srtt = valueAt(tr, "srtt", t);
+    let state = "";
+    const si = lowerBound(tr.states, t + S.origin + 1e-9, "t") - 1;
+    if (si >= 0) { state = " " + stateName(tr.states[si].to); }
+    const nLost = lowerBound(tr.losses, S.view[1] + S.origin, "t") - lowerBound(tr.losses, S.view[0] + S.origin, "t");
+    if (nLost > 0) { state += ", " + nLost + " lost in view"; }
+    const nCe = (lowerBound(tr.ceAcked, S.view[1] + S.origin, "t") - lowerBound(tr.ceAcked, S.view[0] + S.origin, "t")) +
+      (lowerBound(tr.ceReceived, S.view[1] + S.origin, "t") - lowerBound(tr.ceReceived, S.view[0] + S.origin, "t"));
+    if (nCe > 0) { state += ", " + nCe + " CE in view"; }
+    lines.push(traceName(tr).substring(0, 26) + state + "\n  cwnd " + fmt(valueAt(tr, "cwnd", t)) + "  bif " + fmt(valueAt(tr, "bif", t)) +
+      "  rate " + fmt(valueAt(tr, "pacing", t)) + "M  srtt " + fmt(srtt));
+  }
+  return { t, text: lines.join("\n") };
+}
+
+(function congestionEvents() {
+  const canvas = document.getElementById("cc");
+  const tip = document.getElementById("tip");
+  let drag = null;
+  const pos = e => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  const timeAt = mx => S.view[0] + (mx - ccGeom.x0) / ccGeom.plotW * (S.view[1] - S.view[0]);
+  const clampView = v => {
+    let [a, b] = v; const span = Math.max(b - a, 0.01);
+    if (span >= S.full[1] - S.full[0]) { return S.full.slice(); }
+    if (a < S.full[0]) { a = S.full[0]; b = a + span; }
+    if (b > S.full[1]) { b = S.full[1]; a = b - span; }
+    return [a, b];
+  };
+  canvas.addEventListener("mousedown", e => {
+    if (!ccGeom) { return; }
+    const [mx, my] = pos(e);
+    const ov = ccGeom.overview;
+    if (my >= ov.y && my <= ov.y + ov.h) {
+      drag = { mode: "overview", x: mx };
+    } else {
+      drag = { mode: e.shiftKey ? "pan" : "zoom", x: mx, view: S.view.slice() };
+    }
+  });
+  window.addEventListener("mouseup", e => {
+    if (!drag || !ccGeom) { drag = null; return; }
+    const [mx] = pos(e);
+    const ovt = m => S.full[0] + (m - ccGeom.x0) / ccGeom.plotW * (S.full[1] - S.full[0]);
+    if (drag.mode === "zoom" && Math.abs(mx - drag.x) > 4) {
+      const a = timeAt(Math.min(mx, drag.x)), b = timeAt(Math.max(mx, drag.x));
+      S.view = clampView([a, b]);
+    } else if (drag.mode === "overview") {
+      if (Math.abs(mx - drag.x) > 4) { S.view = clampView([ovt(Math.min(mx, drag.x)), ovt(Math.max(mx, drag.x))]); }
+      else { const c = ovt(mx), half = (S.view[1] - S.view[0]) / 2; S.view = clampView([c - half, c + half]); }
+    } else if (drag.mode === "zoom") {
+      S.cursor = timeAt(mx);
+      const b = document.getElementById("to-ladder");
+      b.disabled = false; b.textContent = "Ladder at " + S.cursor.toFixed(3) + " ms";
+    }
+    drag = null;
+    drawCongestion();
+  });
+  canvas.addEventListener("mousemove", e => {
+    const [mx, my] = pos(e);
+    if (drag && drag.mode === "pan") {
+      const dt = (drag.x - mx) / ccGeom.plotW * (drag.view[1] - drag.view[0]);
+      S.view = clampView([drag.view[0] + dt, drag.view[1] + dt]);
+      drawCongestion();
+    } else if (drag && (drag.mode === "zoom" || drag.mode === "overview")) {
+      drawCongestion();
+      const c = canvas.getContext("2d");
+      const top = drag.mode === "overview" ? ccGeom.overview.y : ccGeom.overview.y + ccGeom.overview.h + LAYOUT.gap;
+      const bottom = drag.mode === "overview" ? ccGeom.overview.y + ccGeom.overview.h : ccGeom.yAxis;
+      c.fillStyle = "rgba(60,120,220,0.2)"; c.fillRect(Math.min(mx, drag.x), top, Math.abs(mx - drag.x), bottom - top);
+    }
+    const tp = congestionTip(mx, my);
+    if (tp && my > ccGeom.overview.y + ccGeom.overview.h && !drag) {
+      tip.style.display = "block"; tip.textContent = tp.text;
+      const r = canvas.getBoundingClientRect();
+      tip.style.left = Math.min(mx + 14, r.width - tip.offsetWidth - 4) + "px"; tip.style.top = (my + 14) + "px";
+    } else { tip.style.display = "none"; }
+  });
+  canvas.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  canvas.addEventListener("dblclick", () => { S.view = S.full.slice(); drawCongestion(); });
+  canvas.addEventListener("wheel", e => {
+    if (!ccGeom) { return; }
+    e.preventDefault();
+    const [mx] = pos(e);
+    const t = timeAt(mx), f = Math.exp(e.deltaY * 0.0015);
+    S.view = clampView([t - (t - S.view[0]) * f, t + (S.view[1] - t) * f]);
+    drawCongestion();
+  }, { passive: false });
+  document.getElementById("to-ladder").onclick = () => { if (S.cursor !== null) { showTab("ladder"); ladder.goTo(S.cursor); } };
+})();
+
+/* ---------- Ladder view ---------- */
+
+const ladder = (function () {
+  const canvas = document.getElementById("ladder-canvas");
+  const sel = document.getElementById("conn");
+  const L = { axis: 62, side: 150, top: 26 };
+  const st = { conn: null, top: 0, msPerPx: 0.05, hits: [] };
+
+  function conn() { return S.conns[Number(sel.value)] || null; }
+
+  function sides(c) {
+    /* left: client, right: server; a trace without its peer still shows its own packets */
+    const left = c.client || (c.server ? null : c.other[0]);
+    return { left, right: c.server };
+  }
+
+  function draw() {
+    const { ctx, w, h } = setupCanvas(canvas);
+    st.hits = [];
+    const c = conn();
+    if (!c) { return; }
+    const { left, right } = sides(c);
+    L.side = Math.max(90, Math.min(230, (w - L.axis) / 4));
+    const xl = L.axis + L.side, xr = w - L.side;
+    const y = t => L.top + (t - S.origin - st.top) / st.msPerPx;
+    const tEnd = st.top + (h - L.top) * st.msPerPx;
+    document.getElementById("scale").textContent = (st.msPerPx * 100).toFixed(3) + " ms / 100 px";
+    /* time axis */
+    ctx.fillStyle = "#333"; ctx.strokeStyle = "#e3e3e3"; ctx.lineWidth = 1;
+    for (const v of niceTicks(st.top, tEnd, Math.max(4, h / 80))) {
+      const py = y(v + S.origin); ctx.beginPath(); ctx.moveTo(L.axis, py); ctx.lineTo(w, py); ctx.stroke(); ctx.fillText(fmtTime(v), 4, py + 4);
+    }
+    ctx.strokeStyle = "#444"; ctx.lineWidth = 2;
+    for (const x of [xl, xr]) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+    ctx.font = "12px system-ui";
+    const fit = (text, width) => {
+      if (ctx.measureText(text).width <= width) { return text; }
+      let n = text.length;
+      while (n > 1 && ctx.measureText(text.substring(0, n) + "…").width > width) { n--; }
+      return text.substring(0, n) + "…";
+    };
+    const t0 = st.top + S.origin, t1 = tEnd + S.origin;
+    const lostKeys = side => new Set((side ? side.losses : []).map(l => l.space + ":" + l.pn));
+    const drawSide = (tr, xFrom, xTo, dirSign) => {
+      if (!tr) { return; }
+      const lost = lostKeys(tr);
+      /* packets sent by this side, and those received without a matched sender */
+      const i0 = lowerBound(tr.sent, t0 - 1000, "t"), i1 = lowerBound(tr.sent, t1, "t");
+      let lastLabelY = -1e9, drawn = 0;
+      for (let i = i0; i < i1; i++) {
+        const p = tr.sent[i];
+        const ya = y(p.t);
+        const yb = p.peer ? y(p.peer.t) : null;
+        if (ya > h + 2 && (yb === null || yb > h)) { continue; }
+        if (yb !== null && yb < -2) { continue; }
+        if (yb === null && ya < -2) { continue; }
+        const isLost = lost.has(p.space + ":" + p.pn);
+        const color = isLost ? "#d00" : (dirSign > 0 ? "#2b6cd4" : "#2ba84a");
+        ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1;
+        let xe = xTo, ye = yb;
+        if (yb === null) { xe = (xFrom + xTo) / 2; ye = ya + 12; }
+        ctx.beginPath(); ctx.moveTo(xFrom, ya); ctx.lineTo(xe, ye); ctx.stroke();
+        if (yb !== null) {
+          const ang = Math.atan2(ye - ya, xe - xFrom);
+          ctx.beginPath(); ctx.moveTo(xe, ye); ctx.lineTo(xe - 7 * Math.cos(ang - 0.35), ye - 7 * Math.sin(ang - 0.35)); ctx.lineTo(xe - 7 * Math.cos(ang + 0.35), ye - 7 * Math.sin(ang + 0.35)); ctx.fill();
+        } else {
+          ctx.beginPath(); ctx.moveTo(xe - 4, ye - 4); ctx.lineTo(xe + 4, ye + 4); ctx.moveTo(xe + 4, ye - 4); ctx.lineTo(xe - 4, ye + 4); ctx.stroke();
+        }
+        st.hits.push({ kind: "packet", x1: xFrom, y1: ya, x2: xe, y2: ye, p, tr });
+        if (ya - lastLabelY > 13) {
+          const label = fit(packetLabel(p.ev), (dirSign > 0 ? xFrom - L.axis : w - xFrom) - 8);
+          ctx.fillStyle = "#222";
+          ctx.textAlign = dirSign > 0 ? "right" : "left";
+          ctx.fillText(label, dirSign > 0 ? xFrom - 4 : xFrom + 4, ya + 4);
+          ctx.textAlign = "left";
+          lastLabelY = ya;
+        }
+        drawn++;
+      }
+      return drawn;
+    };
+    if (left) { drawSide(left, xl, xr, 1); }
+    if (right) { drawSide(right, xr, xl, -1); }
+    /* events of each side: state changes, losses */
+    const drawEvents = (tr, x, sign) => {
+      if (!tr) { return; }
+      for (const [arr, color, label] of [[tr.states, "#9b3fc4", s => "state " + stateName(s.to)], [tr.losses, "#d00", l => "lost " + l.pn]]) {
+        const i0 = lowerBound(arr, t0, "t"), i1 = lowerBound(arr, t1, "t");
+        let lastY = -1e9;
+        for (let i = i0; i < i1; i++) {
+          const e = arr[i], py = y(e.t);
+          ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, py, 3.5, 0, 2 * Math.PI); ctx.fill();
+          if (py - lastY > 13) {
+            const text = label(e), tw = ctx.measureText(text).width, tx = sign > 0 ? x + 7 : x - 7 - tw;
+            ctx.fillStyle = "rgba(255,255,255,0.9)"; ctx.fillRect(tx - 2, py - 7, tw + 4, 14);
+            ctx.fillStyle = color; ctx.fillText(text, tx, py + 4); lastY = py;
+          }
+          st.hits.push({ kind: "event", x1: x, y1: py, x2: x, y2: py, ev: e.ev, tr });
+        }
+      }
+    };
+    drawEvents(left, xl, 1);
+    drawEvents(right, xr, -1);
+    /* column headers last, above the packets */
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, L.top - 6);
+    ctx.fillStyle = "#000"; ctx.font = "bold 13px system-ui";
+    ctx.textAlign = "right"; ctx.fillText("client" + (left ? "" : " (no trace)"), xl - 6, 14);
+    ctx.textAlign = "left"; ctx.fillText("server" + (right ? "" : " (no trace)"), xr + 6, 14);
+    ctx.font = "12px system-ui";
+  }
+
+  function segDist(px, py, h) {
+    const dx = h.x2 - h.x1, dy = h.y2 - h.y1, len2 = dx * dx + dy * dy;
+    let u = len2 > 0 ? ((px - h.x1) * dx + (py - h.y1) * dy) / len2 : 0;
+    u = Math.max(0, Math.min(1, u));
+    const cx = h.x1 + u * dx - px, cy = h.y1 + u * dy - py;
+    return Math.sqrt(cx * cx + cy * cy);
+  }
+
+  function showDetails(hit) {
+    const strip = ev => { const o = {}; for (const k in ev) { if (k[0] !== "_") { o[k] = ev[k]; } } return o; };
+    const det = document.getElementById("details");
+    if (hit.kind === "packet") {
+      const p = hit.p;
+      let s = traceName(hit.tr) + "\nsent at " + fmtTime(p.t - S.origin) + "\n" + JSON.stringify(strip(p.ev), null, 1);
+      if (p.peer) { s += "\n\nreceived at " + fmtTime(p.peer.t - S.origin) + " (one-way " + (p.peer.t - p.t).toFixed(3) + " ms)\n" + JSON.stringify(strip(p.peer.ev), null, 1); }
+      else { s += "\n\nnot received" + (hit.tr && lostKeySet(hit.tr).has(p.space + ":" + p.pn) ? " (declared lost)" : " (or peer trace missing)"); }
+      det.textContent = s;
+    } else {
+      det.textContent = traceName(hit.tr) + "\nat " + fmtTime(hit.ev._t - S.origin) + "\n" + JSON.stringify(strip(hit.ev), null, 1);
+    }
+  }
+  function lostKeySet(tr) { return new Set(tr.losses.map(l => l.space + ":" + l.pn)); }
+
+  canvas.addEventListener("click", e => {
+    const r = canvas.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    let best = null, bd = 7;
+    for (const h of st.hits) { const d = segDist(mx, my, h); if (d < bd) { bd = d; best = h; } }
+    if (best) { showDetails(best); }
+  });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect(), my = e.clientY - r.top;
+    if (e.ctrlKey) {
+      const tAt = st.top + (my - L.top) * st.msPerPx;
+      st.msPerPx = Math.min(1000, Math.max(0.0005, st.msPerPx * Math.exp(e.deltaY * 0.002)));
+      st.top = tAt - (my - L.top) * st.msPerPx;
+    } else {
+      st.top += e.deltaY * st.msPerPx;
+    }
+    st.top = Math.max(S.full ? S.full[0] - 10 * st.msPerPx : 0, st.top);
+    draw();
+  }, { passive: false });
+  let dragY = null;
+  canvas.addEventListener("mousedown", e => { dragY = { y: e.clientY, top: st.top }; });
+  window.addEventListener("mouseup", () => { dragY = null; });
+  canvas.addEventListener("mousemove", e => { if (dragY && e.buttons) { st.top = dragY.top - (e.clientY - dragY.y) * st.msPerPx; draw(); } });
+  document.getElementById("zoom-in").onclick = () => { st.msPerPx /= 2; draw(); };
+  document.getElementById("zoom-out").onclick = () => { st.msPerPx *= 2; draw(); };
+  document.getElementById("goto").onchange = e => { goTo(Number(e.target.value)); };
+  sel.onchange = () => { toStart(); };
+
+  /* start of the selected connection, a few pixels above its first packet */
+  function toStart() {
+    const c = conn();
+    let t = Infinity;
+    if (c) { for (const tr of [c.client, c.server, ...c.other]) { if (tr && tr.sent.length > 0) { t = Math.min(t, tr.sent[0].t); } } }
+    st.top = isFinite(t) ? t - S.origin - 20 * st.msPerPx : 0;
+    draw();
+  }
+
+  function goTo(t) {
+    /* put time t a quarter of the way down */
+    const h = canvas.clientHeight || 600;
+    st.top = t - (h / 4) * st.msPerPx;
+    document.getElementById("goto").value = t.toFixed(3);
+    draw();
+  }
+
+  function reset() {
+    /* start at a scale where the first packets are readable */
+    st.msPerPx = 0.05;
+    toStart();
+  }
+  return { draw, reset, goTo };
+})();
+
+function buildConnList() {
+  const sel = document.getElementById("conn");
+  sel.innerHTML = "";
+  S.conns.forEach((c, i) => {
+    const o = document.createElement("option");
+    const n = (c.client ? c.client.sent.length : 0) + (c.server ? c.server.sent.length : 0);
+    o.value = i; o.textContent = c.id.substring(0, 16) + " (" + (c.client ? "client" : "") + (c.client && c.server ? "+" : "") + (c.server ? "server" : "") + ", " + n + " packets)";
+    sel.append(o);
+  });
+}
+
+/* ---------- Tabs, loading ---------- */
+
+function showTab(name) {
+  for (const v of ["congestion", "ladder"]) {
+    document.getElementById(v).classList.toggle("active", v === name);
+    document.getElementById("tab-" + v).classList.toggle("active", v === name);
+  }
+  if (name === "congestion") { drawCongestion(); } else { ladder.draw(); }
+}
+document.getElementById("tab-congestion").onclick = () => showTab("congestion");
+document.getElementById("tab-ladder").onclick = () => showTab("ladder");
+/* redraw when a canvas changes size, including when its tab is shown */
+const resizeObserver = new ResizeObserver(entries => {
+  for (const e of entries) {
+    if (e.target.id === "ccwrap") { drawCongestion(); } else { ladder.draw(); }
+  }
+});
+resizeObserver.observe(document.getElementById("ccwrap"));
+resizeObserver.observe(document.getElementById("ladder-wrap"));
+
+async function loadFiles(files) {
+  const status = document.getElementById("status");
+  const traces = [];
+  for (const f of files) {
+    status.textContent = "Loading " + f.name + "...";
+    try { loadFileText(f.name, await f.text(), traces); }
+    catch (e) { status.textContent = f.name + ": " + e.message; return; }
+  }
+  for (const t of traces) { t.index = S.traces.length; S.traces.push(t); }
+  resetModel();
+}
+document.getElementById("files").onchange = e => loadFiles([...e.target.files]);
+window.addEventListener("dragover", e => { e.preventDefault(); document.getElementById("drop").style.display = "flex"; });
+window.addEventListener("dragleave", e => { if (e.target === document.getElementById("drop")) { document.getElementById("drop").style.display = "none"; } });
+window.addEventListener("drop", e => { e.preventDefault(); document.getElementById("drop").style.display = "none"; loadFiles([...e.dataTransfer.files]); });
+
+/* Traces embedded by qlogview.py */
+(function loadEmbedded() {
+  const nodes = document.querySelectorAll('script[type="application/qlog"]');
+  if (nodes.length === 0) { return; }
+  try {
+    for (const n of nodes) { loadFileText(n.dataset.name || "embedded", n.textContent, S.traces); }
+    S.traces.forEach((t, i) => { t.index = i; });
+    resetModel();
+  } catch (e) { document.getElementById("status").textContent = "Embedded trace: " + e.message; }
+})();
+</script>
+</body>
+</html>
